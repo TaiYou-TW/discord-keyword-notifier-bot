@@ -32,6 +32,9 @@ DEFAULT_COOLDOWN = int(os.getenv("DEFAULT_COOLDOWN", "30"))
 NOTIFICATION_MAX_DESCRIPTION_LENGTH = int(
     os.getenv("NOTIFICATION_MAX_DESCRIPTION_LENGTH", "150")
 )
+# Discord rejects a message carrying more than 10 embeds; keep every multi-embed
+# send at or below this.
+MAX_EMBEDS_PER_MESSAGE = 10
 ADMIN_USER_IDS = [
     int(uid.strip())
     for uid in os.getenv("ADMIN_USER_IDS", "").split(",")
@@ -188,10 +191,13 @@ TRANSCRIBE_JOB_TIMEOUT = int(os.getenv("TRANSCRIBE_JOB_TIMEOUT", "540"))
 
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
 OPENAI_BASE_URL = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
-SUMMARY_MODEL = os.getenv("SUMMARY_MODEL", "gpt-5-nano")
-# reasoning_effort for reasoning models (minimal/low/medium/high). Summaries
-# don't need much thinking; leave blank to omit the parameter entirely (needed
-# for non-reasoning models or providers that reject it).
+SUMMARY_MODEL = os.getenv("SUMMARY_MODEL", "gpt-6-luna")
+# reasoning_effort for reasoning models. gpt-6-luna accepts
+# none/low/medium/high/xhigh/max (older gpt-5-era models used "minimal" instead
+# of "none"). Summaries don't need much thinking, and reasoning tokens bill as
+# output, so keep this low -- or "none" to drop them entirely. Leave blank to
+# omit the parameter (needed for non-reasoning models or providers that reject
+# it).
 SUMMARY_REASONING_EFFORT = os.getenv("SUMMARY_REASONING_EFFORT", "low").strip()
 # Transcripts longer than this are truncated before summarizing (cost guard).
 SUMMARY_MAX_TRANSCRIPT_CHARS = int(

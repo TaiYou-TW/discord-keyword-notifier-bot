@@ -6,6 +6,7 @@ import discord
 
 from config import (
     DEFAULT_COOLDOWN,
+    MAX_EMBEDS_PER_MESSAGE,
     NOTIFICATION_MAX_DESCRIPTION_LENGTH,
     ZERO_WIDTH_SPACE,
     logger,
@@ -267,7 +268,10 @@ class KeywordMixin:
         )
 
         extra_embeds: list[discord.Embed] = []
-        for extra_url in image_urls[1:]:
+        # The main embed already carries image_urls[0], so only
+        # MAX_EMBEDS_PER_MESSAGE - 1 slots are left; anything beyond that makes
+        # Discord reject the whole message.
+        for extra_url in image_urls[1:MAX_EMBEDS_PER_MESSAGE]:
             # set url as same as message jump url to make multi-image preview in one embed
             # and don't set other properties to avoid this trick failed
             extra = discord.Embed(color=0x3498DB, url=message.jump_url)
