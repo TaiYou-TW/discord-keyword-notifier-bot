@@ -205,4 +205,20 @@ GROQ_TRANSCRIBE_MODEL = os.getenv("GROQ_TRANSCRIBE_MODEL", "whisper-large-v3-tur
 # ~7 MB per 30 min) to stay under Groq's upload size limit.
 GROQ_CHUNK_SECONDS = int(os.getenv("GROQ_CHUNK_SECONDS", "1800"))
 
+# Reminders (/notify). Times users type are interpreted in this timezone --
+# the container itself runs on UTC, so leaving this unset would silently shift
+# every "15:00" by 8 hours. Must be an IANA name; an unknown one falls back to
+# UTC with a warning (see reminder.py).
+REMINDER_TIMEZONE = os.getenv("REMINDER_TIMEZONE", "Asia/Taipei")
+# How often to sweep for due reminders. This is also the worst-case delivery
+# lag, so keep it well under a minute.
+REMINDER_POLL_INTERVAL = int(os.getenv("REMINDER_POLL_INTERVAL", "20"))
+# Per-user cap on outstanding reminders, so one person can't queue thousands
+# of DMs at someone else.
+REMINDER_MAX_PENDING_PER_USER = int(
+    os.getenv("REMINDER_MAX_PENDING_PER_USER", "20")
+)
+# Refuse reminders further out than this; mostly a typo guard ("2126-01-01").
+REMINDER_MAX_DAYS_AHEAD = int(os.getenv("REMINDER_MAX_DAYS_AHEAD", "365"))
+
 ZERO_WIDTH_SPACE = "\u200b"

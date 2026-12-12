@@ -1,3 +1,4 @@
+import asyncio
 import io
 import os
 import re
@@ -12,6 +13,13 @@ from config import (
     ADMIN_USER_IDS,
     RCLONE_REMOTE,
     RECORDING_OUTPUT_DIR,
+    REMINDER_MAX_PENDING_PER_USER,
+)
+from draw import DrawError, draw_winners, parse_draw_options
+from reminder import (
+    MAX_MESSAGE_LENGTH as REMINDER_MAX_MESSAGE_LENGTH,
+    ReminderTimeError,
+    parse_reminder_time,
 )
 from summarize import SummarizeError, parse_media_url, parse_video_id
 
@@ -1887,4 +1895,152 @@ async def summarize_audio(
         ),
         link,
         transcript,
+    )
+
+
+@bot.tree.command(name="draw", description="抽籤：從候選項目中隨機抽出指定數量")
+@app_commands.describe(
+    options="候選項目，用 , 、 ; 或換行分隔（沒有分隔符號時以空白分隔）",
+    count="要抽出幾個（預設 1，不重複抽取）",
+)
+async def draw(interaction: discord.Interaction, options: str, count: int = 1):
+    try:
+        pool = parse_draw_options(options)
+        winners = draw_winners(pool, count)
+    except DrawError as exc:
+        await interaction.response.send_message(f"❌ {exc}", ephemeral=True)
+        return
+
+    if len(winners) == 1:
+        result = f"🎉 **{winners[0]}**"
+    else:
+        result = "\n".join(f"{i}. **{name}**" for i, name in enumerate(winners, 1))
+
+    embed = discord.Embed(
+        title=f"🎲 抽籤結果（{len(winners)} / {len(pool)}）",
+        description=result,
+        color=0x9B59B6,
+        timestamp=interaction.created_at,
+    )
+
+    pool_text = "、".join(pool)
+    if len(pool_text) > 1000:
+        pool_text = pool_text[:1000] + "…"
+    embed.add_field(name="候選項目", value=pool_text, inline=False)
+    embed.set_footer(text=f"由 {interaction.user.name} 抽出")
+
+    # Draws are public on purpose: a result only others can't see isn't a draw.
+    await interaction.response.send_message(embed=embed)
+    logger.info(
+        "Draw by %s(%d): %d of %d -> %s",
+        interaction.user,
+        interaction.user.id,
+        len(winners),
+        len(pool),
+        winners,
+    )
+
+
+@bot.tree.command(name="notify", description="設定提醒：在指定時間提醒某個人")
+@app_commands.describe(
+    user="要提醒的對象",
+    time="時間，例如 30m、1h30m、明天 9:00、12/25 20:00、晚上9點半",
+    message="提醒內容（可留空）",
+)
+async def notify(
+    interaction: discord.Interaction,
+    user: discord.User,
+    time: str,
+    message: str = "",
+):
+    if user.bot:
+        await interaction.response.send_message(
+            "❌ 不能提醒機器人。", ephemeral=True
+        )
+        return
+
+    is_self = user.id == interaction.user.id
+
+    # Keep the bot from being used to DM strangers: outside a shared server you
+    # may only remind yourself, and inside one the target must be a member.
+    if interaction.guild is None:
+        if not is_self:
+            await interaction.response.send_message(
+                "❌ 在私訊只能提醒你自己。要提醒別人請到共同的伺服器中使用。",
+                ephemeral=True,
+            )
+            return
+    elif not is_self and interaction.guild.get_member(user.id) is None:
+        await interaction.response.send_message(
+            "❌ 只能提醒這個伺服器裡的成員。", ephemeral=True
+        )
+        return
+
+    message = message.strip()
+    if len(message) > REMINDER_MAX_MESSAGE_LENGTH:
+        await interaction.response.send_message(
+            f"❌ 提醒內容太長了（{len(message)} 字），最多 "
+            f"{REMINDER_MAX_MESSAGE_LENGTH} 字。",
+            ephemeral=True,
+        )
+        return
+
+    try:
+        due = parse_reminder_time(time)
+    except ReminderTimeError as exc:
+        await interaction.response.send_message(f"❌ {exc}", ephemeral=True)
+        return
+
+    pending = await asyncio.to_thread(
+        bot.count_pending_reminders_sync, interaction.user.id
+    )
+    if pending >= REMINDER_MAX_PENDING_PER_USER:
+        await interaction.response.send_message(
+            f"❌ 你已經有 {pending} 則未送出的提醒，達到上限 "
+            f"{REMINDER_MAX_PENDING_PER_USER} 則。",
+            ephemeral=True,
+        )
+        return
+
+    due_ts = int(due.timestamp())
+    try:
+        reminder_id = await asyncio.to_thread(
+            bot.add_reminder_sync,
+            creator_id=interaction.user.id,
+            target_id=user.id,
+            guild_id=interaction.guild.id if interaction.guild else 0,
+            channel_id=interaction.channel_id or 0,
+            message=message,
+            due_ts=due_ts,
+        )
+    except Exception:
+        logger.exception(
+            "Failed to store reminder for %s(%d)", interaction.user, interaction.user.id
+        )
+        await interaction.response.send_message(
+            "❌ 儲存提醒失敗，請稍後再試。", ephemeral=True
+        )
+        return
+
+    embed = discord.Embed(
+        title="✅ 已設定提醒",
+        description=message or "（沒有內容）",
+        color=0x2ECC71,
+        timestamp=interaction.created_at,
+    )
+    embed.add_field(name="對象", value=user.mention, inline=True)
+    embed.add_field(name="時間", value=f"<t:{due_ts}:F>（<t:{due_ts}:R>）", inline=False)
+    embed.set_footer(text=f"提醒編號 #{reminder_id}")
+
+    # Reminders aimed at someone else are confirmed in public, so setting one
+    # for another person is never a silent action.
+    await interaction.response.send_message(embed=embed, ephemeral=is_self)
+    logger.info(
+        "Reminder #%d set by %s(%d) for %s(%d) at %d",
+        reminder_id,
+        interaction.user,
+        interaction.user.id,
+        user,
+        user.id,
+        due_ts,
     )
