@@ -19,11 +19,19 @@ from config import (
 )
 from draw import DrawError, draw_winners, parse_draw_options
 from reminder import (
+    DELIVERY_DM,
+    DELIVERY_PUBLIC,
     MAX_MESSAGE_LENGTH as REMINDER_MAX_MESSAGE_LENGTH,
     TZ as REMINDER_TZ,
     ReminderTimeError,
     parse_reminder_time,
 )
+
+# How each delivery mode is labelled back to users.
+_DELIVERY_LABELS = {
+    DELIVERY_DM: "🔔 私訊",
+    DELIVERY_PUBLIC: "📢 公開 tag",
+}
 from summarize import SummarizeError, parse_media_url, parse_video_id
 
 # Discord hard limits we page under: 2000 chars per message content, and for
@@ -1949,13 +1957,22 @@ async def draw(interaction: discord.Interaction, options: str, count: int = 1):
     user="要提醒的對象",
     time="時間，例如 30m、1h30m、明天 9:00、12/25 20:00、晚上9點半",
     message="提醒內容（可留空）",
+    delivery="怎麼提醒（可留空，預設私訊）",
+)
+@app_commands.choices(
+    delivery=[
+        app_commands.Choice(name="私訊（預設）", value=DELIVERY_DM),
+        app_commands.Choice(name="在這個頻道公開 tag", value=DELIVERY_PUBLIC),
+    ]
 )
 async def remind(
     interaction: discord.Interaction,
     user: discord.User,
     time: str,
     message: str = "",
+    delivery: app_commands.Choice[str] | None = None,
 ):
+    mode = delivery.value if delivery is not None else DELIVERY_DM
     if user.bot:
         await interaction.response.send_message(
             "❌ 不能提醒機器人。", ephemeral=True
@@ -2015,6 +2032,7 @@ async def remind(
             channel_id=interaction.channel_id or 0,
             message=message,
             due_ts=due_ts,
+            delivery=mode,
         )
     except Exception:
         logger.exception(
@@ -2032,6 +2050,7 @@ async def remind(
         timestamp=interaction.created_at,
     )
     embed.add_field(name="對象", value=user.mention, inline=True)
+    embed.add_field(name="方式", value=_DELIVERY_LABELS[mode], inline=True)
     embed.add_field(name="時間", value=f"<t:{due_ts}:F>（<t:{due_ts}:R>）", inline=False)
     embed.set_footer(text=f"提醒編號 #{reminder_id}｜用 /remind_cancel 取消")
 
@@ -2039,13 +2058,14 @@ async def remind(
     # for another person is never a silent action.
     await interaction.response.send_message(embed=embed, ephemeral=is_self)
     logger.info(
-        "Reminder #%d set by %s(%d) for %s(%d) at %d",
+        "Reminder #%d set by %s(%d) for %s(%d) at %d via %s",
         reminder_id,
         interaction.user,
         interaction.user.id,
         user,
         user.id,
         due_ts,
+        mode,
     )
 
 
@@ -2128,9 +2148,10 @@ async def remind_list(interaction: discord.Interaction):
                 else f"<@{int(row['target_id'])}>"
             )
             body = (row["message"] or "（無內容）").replace("\n", " ")
+            mode = _DELIVERY_LABELS.get(row["delivery"], row["delivery"])
             lines.append(
                 f"`#{row['id']}` <t:{int(row['due_ts'])}:f>（<t:{int(row['due_ts'])}:R>）"
-                f" → {target}\n　{body}"
+                f" → {target}　{mode}\n　{body}"
             )
     if for_me:
         if lines:
@@ -2138,9 +2159,10 @@ async def remind_list(interaction: discord.Interaction):
         lines.append("**別人設給你的**")
         for row in for_me:
             body = (row["message"] or "（無內容）").replace("\n", " ")
+            mode = _DELIVERY_LABELS.get(row["delivery"], row["delivery"])
             lines.append(
                 f"`#{row['id']}` <t:{int(row['due_ts'])}:f>（<t:{int(row['due_ts'])}:R>）"
-                f" ← <@{int(row['creator_id'])}>\n　{body}"
+                f" ← <@{int(row['creator_id'])}>　{mode}\n　{body}"
             )
 
     await _send_paginated_lines(

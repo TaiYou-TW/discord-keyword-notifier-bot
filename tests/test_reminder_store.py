@@ -6,11 +6,20 @@ import time
 import pytest
 
 from conftest import FakeChannel, FakeUser, make_reminder_bot
+from reminder import DELIVERY_DM, DELIVERY_PUBLIC
 
 ALICE, BOB, EVE = 111, 222, 333
 
 
-def add(bot, creator=ALICE, target=ALICE, message="喝水", due_in=3600, channel_id=9):
+def add(
+    bot,
+    creator=ALICE,
+    target=ALICE,
+    message="喝水",
+    due_in=3600,
+    channel_id=9,
+    delivery=DELIVERY_DM,
+):
     return bot.add_reminder_sync(
         creator_id=creator,
         target_id=target,
@@ -18,7 +27,12 @@ def add(bot, creator=ALICE, target=ALICE, message="喝水", due_in=3600, channel
         channel_id=channel_id,
         message=message,
         due_ts=int(time.time()) + due_in,
+        delivery=delivery,
     )
+
+
+def claim_one(bot):
+    return bot._claim_due_reminders_sync(int(time.time()))[0]
 
 
 # ---- listing ---------------------------------------------------------------
@@ -206,3 +220,130 @@ def test_empty_message_still_delivers(reminder_bot):
     row = reminder_bot._claim_due_reminders_sync(int(time.time()))[0]
     assert asyncio.run(reminder_bot._deliver_reminder(row)) == "sent"
     assert reminder_bot.users[BOB].dms[0]["embed"].description
+
+
+# ---- delivery mode ---------------------------------------------------------
+
+
+def test_default_delivery_is_dm(reminder_bot):
+    add(reminder_bot)
+    assert reminder_bot.list_reminders_sync(ALICE)[0]["delivery"] == DELIVERY_DM
+
+
+def test_delivery_mode_is_stored(reminder_bot):
+    add(reminder_bot, delivery=DELIVERY_PUBLIC)
+    assert reminder_bot.list_reminders_sync(ALICE)[0]["delivery"] == DELIVERY_PUBLIC
+
+
+def test_unknown_delivery_mode_is_rejected(reminder_bot):
+    with pytest.raises(ValueError):
+        add(reminder_bot, delivery="carrier-pigeon")
+
+
+def test_public_mode_posts_in_the_channel_and_does_not_dm(reminder_bot):
+    add(reminder_bot, ALICE, BOB, due_in=-5, delivery=DELIVERY_PUBLIC)
+    row = claim_one(reminder_bot)
+
+    assert asyncio.run(reminder_bot._deliver_reminder(row)) == "sent"
+    assert len(reminder_bot.channel.sent) == 1
+    assert reminder_bot.channel.sent[0]["content"] == f"<@{BOB}>"
+    # The point of public mode: it must not quietly DM instead.
+    assert reminder_bot.users[BOB].dms == []
+
+
+def test_public_mode_mentions_are_allowed(reminder_bot):
+    add(reminder_bot, ALICE, BOB, due_in=-5, delivery=DELIVERY_PUBLIC)
+    asyncio.run(reminder_bot._deliver_reminder(claim_one(reminder_bot)))
+
+    mentions = reminder_bot.channel.sent[0]["allowed_mentions"]
+    assert mentions.users is True
+
+
+def test_public_mode_falls_back_to_dm(tmp_path):
+    """A deleted channel must not swallow the reminder."""
+    users = {ALICE: FakeUser(ALICE), BOB: FakeUser(BOB)}
+    bot = make_reminder_bot(tmp_path / "r.db", users, FakeChannel(fail=True))
+    add(bot, ALICE, BOB, due_in=-5, delivery=DELIVERY_PUBLIC)
+
+    assert asyncio.run(bot._deliver_reminder(claim_one(bot))) == "sent"
+    assert len(users[BOB].dms) == 1
+
+
+def test_dm_mode_still_prefers_the_dm(reminder_bot):
+    add(reminder_bot, ALICE, BOB, due_in=-5, delivery=DELIVERY_DM)
+    asyncio.run(reminder_bot._deliver_reminder(claim_one(reminder_bot)))
+
+    assert len(reminder_bot.users[BOB].dms) == 1
+    assert reminder_bot.channel.sent == []
+
+
+def test_public_mode_with_no_channel_still_dms(tmp_path):
+    users = {ALICE: FakeUser(ALICE), BOB: FakeUser(BOB)}
+    bot = make_reminder_bot(tmp_path / "r.db", users, None)
+    add(bot, ALICE, BOB, due_in=-5, channel_id=0, delivery=DELIVERY_PUBLIC)
+
+    assert asyncio.run(bot._deliver_reminder(claim_one(bot))) == "sent"
+    assert len(users[BOB].dms) == 1
+
+
+def test_both_routes_failing_in_public_mode_reports_failure(tmp_path):
+    users = {ALICE: FakeUser(ALICE), BOB: FakeUser(BOB, refuse_dm=True)}
+    bot = make_reminder_bot(tmp_path / "r.db", users, FakeChannel(fail=True))
+    add(bot, ALICE, BOB, due_in=-5, delivery=DELIVERY_PUBLIC)
+
+    assert asyncio.run(bot._deliver_reminder(claim_one(bot))) == "failed"
+
+
+# ---- schema migration ------------------------------------------------------
+
+
+def test_delivery_column_is_added_to_an_existing_table(tmp_path):
+    """Databases created before this feature must migrate in place."""
+    import sqlite3
+
+    db = tmp_path / "legacy.db"
+    conn = sqlite3.connect(str(db))
+    conn.execute(
+        """
+        CREATE TABLE reminders (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            creator_id INTEGER NOT NULL,
+            target_id INTEGER NOT NULL,
+            guild_id INTEGER NOT NULL DEFAULT 0,
+            channel_id INTEGER NOT NULL DEFAULT 0,
+            message TEXT NOT NULL DEFAULT '',
+            due_ts INTEGER NOT NULL,
+            created_ts INTEGER NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending'
+        )
+        """
+    )
+    conn.execute(
+        "INSERT INTO reminders (creator_id, target_id, message, due_ts, created_ts) "
+        "VALUES (?, ?, ?, ?, ?)",
+        (ALICE, BOB, "舊的提醒", int(time.time()) + 600, int(time.time())),
+    )
+    conn.commit()
+
+    bot = make_reminder_bot(db)  # runs ensure_reminder_schema
+    conn.close()
+
+    rows = bot.list_reminders_sync(ALICE)
+    assert len(rows) == 1
+    assert rows[0]["message"] == "舊的提醒"
+    # Everything that existed before the option was a DM.
+    assert rows[0]["delivery"] == DELIVERY_DM
+
+
+def test_migration_is_idempotent(tmp_path):
+    import sqlite3
+
+    db = tmp_path / "twice.db"
+    bot = make_reminder_bot(db)
+    conn = sqlite3.connect(str(db))
+    bot.ensure_reminder_schema(conn)  # second run must not raise
+    bot.ensure_reminder_schema(conn)
+    conn.commit()
+    columns = [r[1] for r in conn.execute("PRAGMA table_info(reminders)")]
+    conn.close()
+    assert columns.count("delivery") == 1

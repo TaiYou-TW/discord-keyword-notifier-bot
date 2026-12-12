@@ -46,7 +46,7 @@ docker compose up --build
 - `/summarize <url> [lang] [transcript]`：摘要 YouTube 影片，可附上完整逐字稿
 - `/summarize_audio [file] [url] [lang] [transcript]`：摘要上傳的音檔，或 Google Drive／Dropbox 連結
 - `/draw <options> [count]`：抽籤，從候選項目中隨機抽出指定數量
-- `/remind <user> <time> [message]`：在指定時間提醒某個人（私訊，關不到就回原頻道）
+- `/remind <user> <time> [message] [delivery]`：在指定時間提醒某個人（可選私訊或公開 tag）
 - `/remind_list`：查看你設定的、以及別人設給你的提醒
 - `/remind_cancel <reminder_id>`：取消一則還沒送出的提醒（支援自動完成）
 - Twitter Profile 新推文推播到指定 Discord 頻道（可選）
@@ -334,7 +334,7 @@ OpenAI 與 Groq 都透過 OpenAI 相容 SDK 呼叫，只差 `base_url` 與金鑰
 ```
 /remind user:@someone time:30m message:記得交週報
 /remind user:@me time:明天 9:00
-/remind user:@someone time:12/25 20:00 message:聖誕節
+/remind user:@someone time:12/25 20:00 message:聖誕節 delivery:在這個頻道公開 tag
 ```
 
 支援的時間寫法：
@@ -348,11 +348,21 @@ OpenAI 與 Groq 都透過 OpenAI 相容 SDK 呼叫，只差 `base_url` 與金鑰
 
 - **時區**由 `REMINDER_TIMEZONE` 決定（預設 `Asia/Taipei`），時間在資料庫裡存 UTC epoch。
   顯示一律用 Discord 的 `<t:...>` 標記，每個人看到的都是自己的時區。
-- 提醒走**私訊**；對方關閉私訊時改回當初設定的頻道並 tag 他。
 - **重開不會掉**：提醒存在 SQLite `reminders` 表，Bot 離線期間到期的提醒會在重新上線後補送，
   並標記「延遲送達」。
 - 幫別人設的提醒，**確認訊息是公開的**（提醒自己才是 ephemeral），避免被拿來偷偷灌私訊。
   另外只能提醒同伺服器的成員，且每人未送出的提醒上限 `REMINDER_MAX_PENDING_PER_USER` 則。
+
+### 提醒方式（`delivery`，選填）
+
+| 選項 | 行為 |
+| --- | --- |
+| 私訊（預設，留空就是這個） | 私訊對方；送不到才改回當初設定的頻道並 tag 他 |
+| 在這個頻道公開 tag | 在當初設定的頻道公開 tag 對方；送不到才改走私訊 |
+
+- 兩種都有兩條路可走，所以對方關私訊、或頻道被刪掉，提醒都不會默默消失。
+- `/remind_list` 會標出每則提醒用哪一種（🔔 私訊／📢 公開 tag）。
+- 公開 tag 發在**當初設定提醒的那個頻道**，不是另外指定頻道。
 
 ### 查看與取消
 
@@ -392,7 +402,7 @@ pytest
 - 測試在 `tests/`，純離線：不連 Discord、不打任何外部 API、不碰正式資料庫
   （`tests/conftest.py` 會把 `DB_PATH` 指到暫存檔，需要 SQLite 的測試各自用 `tmp_path`）。
 - 涵蓋 `/draw` 的分隔與上限、`/remind` 的時間解析（含所有該被拒絕的輸入）、提醒的儲存／
-  取消權限／佇列與送達（私訊、頻道 fallback、延遲標記、重啟回收），以及所有 slash 指令
-  的註冊與參數型別。
+  取消權限／佇列與送達（兩種 delivery 模式與各自的 fallback、延遲標記、重啟回收、
+  舊資料庫的欄位遷移），以及所有 slash 指令的註冊與參數型別。
 - `conftest.py` 在缺少 `python-dotenv` 時會自動塞一個 stub，所以不完整的開發用 venv 也跑得動。
 - CI：每次 push 到 `main` 和每個 PR 都會跑（見 `.github/workflows/ci.yml`）。
