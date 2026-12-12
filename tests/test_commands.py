@@ -49,11 +49,27 @@ def test_draw_signature(registered):
 
 def test_remind_signature(registered):
     params = registered["remind"].parameters
-    assert [p.name for p in params] == ["user", "time", "message"]
+    assert [p.name for p in params] == ["user", "time", "message", "delivery"]
     assert params[0].type is discord.AppCommandOptionType.user
     assert params[0].required is True
     assert params[1].required is True
     assert params[2].required is False
+
+
+def test_remind_delivery_is_an_optional_choice(registered):
+    delivery = registered["remind"].parameters[3]
+    assert delivery.required is False
+    assert delivery.type is discord.AppCommandOptionType.string
+    assert [choice.value for choice in delivery.choices] == ["dm", "public"]
+    # Discord caps a choice name at 100 characters.
+    assert all(len(choice.name) <= 100 for choice in delivery.choices)
+
+
+def test_delivery_labels_cover_every_mode():
+    from commands import _DELIVERY_LABELS
+    from reminder import DELIVERY_MODES
+
+    assert set(_DELIVERY_LABELS) == set(DELIVERY_MODES)
 
 
 def test_remind_cancel_signature(registered):

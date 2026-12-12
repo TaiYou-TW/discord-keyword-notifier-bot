@@ -6,8 +6,12 @@ say, and where it was set up. ``reminder_monitor`` polls for due rows every
 that fell due while the bot was down goes out on the next poll, flagged as
 late.
 
-Delivery is a DM to the target, falling back to the channel the reminder was
-created in (mentioning them) when their DMs are closed.
+Delivery is a DM to the target by default, falling back to the channel the
+reminder was created in (mentioning them) when their DMs are closed. Passing
+``delivery=public`` flips that around: the reminder is posted in the origin
+channel as a mention, and only falls back to a DM if that fails. Either way
+there are two chances to land, so one closed DM or one deleted channel does
+not silently swallow a reminder.
 
 Times are parsed in ``REMINDER_TIMEZONE`` (default Asia/Taipei) and stored as
 UTC epoch seconds, so a container running on UTC still reads "15:00" the way
@@ -42,9 +46,15 @@ REMINDER_SCHEMA = """
         message TEXT NOT NULL DEFAULT '',
         due_ts INTEGER NOT NULL,
         created_ts INTEGER NOT NULL,
-        status TEXT NOT NULL DEFAULT 'pending'
+        status TEXT NOT NULL DEFAULT 'pending',
+        delivery TEXT NOT NULL DEFAULT 'dm'
     )
 """
+
+# How a reminder reaches its target.
+DELIVERY_DM = "dm"          # DM first, fall back to the origin channel
+DELIVERY_PUBLIC = "public"  # mention in the origin channel, fall back to DM
+DELIVERY_MODES = (DELIVERY_DM, DELIVERY_PUBLIC)
 
 # Delivered this far past due means the bot was down; under it is poll jitter.
 LATE_DELIVERY_SECONDS = 300
@@ -319,6 +329,17 @@ class ReminderMixin:
             "CREATE INDEX IF NOT EXISTS idx_reminders_due "
             "ON reminders(status, due_ts)"
         )
+        # Tables created before the delivery option predate this column.
+        # Existing rows were all DMs, which is exactly the column default.
+        columns = [
+            row[1] for row in conn.execute("PRAGMA table_info(reminders)").fetchall()
+        ]
+        if "delivery" not in columns:
+            logger.info("Adding reminders.delivery column (default 'dm')")
+            conn.execute(
+                "ALTER TABLE reminders ADD COLUMN "
+                "delivery TEXT NOT NULL DEFAULT 'dm'"
+            )
 
     # ---- storage (sync; call through asyncio.to_thread) --------------------
 
@@ -331,15 +352,18 @@ class ReminderMixin:
         channel_id: int,
         message: str,
         due_ts: int,
+        delivery: str = DELIVERY_DM,
     ) -> int:
+        if delivery not in DELIVERY_MODES:
+            raise ValueError(f"unknown delivery mode: {delivery!r}")
         conn = sqlite3.connect(self.db_path)
         try:
             cursor = conn.execute(
                 """
                 INSERT INTO reminders
                     (creator_id, target_id, guild_id, channel_id, message,
-                     due_ts, created_ts, status)
-                VALUES (?, ?, ?, ?, ?, ?, ?, 'pending')
+                     due_ts, created_ts, status, delivery)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)
                 """,
                 (
                     creator_id,
@@ -349,6 +373,7 @@ class ReminderMixin:
                     message,
                     due_ts,
                     int(time.time()),
+                    delivery,
                 ),
             )
             conn.commit()
@@ -513,33 +538,57 @@ class ReminderMixin:
 
         embed = self._build_reminder_embed(row, creator_label)
 
+        mode = row.get("delivery") or DELIVERY_DM
+        if mode == DELIVERY_PUBLIC:
+            order = (self._send_reminder_public, self._send_reminder_dm)
+        else:
+            order = (self._send_reminder_dm, self._send_reminder_public)
+
+        for attempt, send in enumerate(order):
+            if await send(row, target, embed):
+                return "sent"
+            if attempt == 0:
+                logger.info(
+                    "Reminder %s: %s delivery failed, trying the other route",
+                    row["id"],
+                    mode,
+                )
+        return "failed"
+
+    async def _send_reminder_dm(self, row: dict, target, embed) -> bool:
         try:
             await target.send(embed=embed)
-            return "sent"
+            return True
         except discord.Forbidden:
             logger.info(
-                "Reminder %s: DM to %s(%d) refused, trying the origin channel",
-                row["id"], target, target_id,
+                "Reminder %s: DM to %s(%d) refused",
+                row["id"], target, int(row["target_id"]),
             )
         except Exception:
-            logger.exception("Reminder %s: DM to %s failed", row["id"], target_id)
+            logger.exception(
+                "Reminder %s: DM to %s failed", row["id"], row["target_id"]
+            )
+        return False
 
+    async def _send_reminder_public(self, row: dict, target, embed) -> bool:
         channel_id = int(row.get("channel_id") or 0)
         if not channel_id:
-            return "failed"
+            return False
         try:
-            channel = self.get_channel(channel_id) or await self.fetch_channel(channel_id)
+            channel = (
+                self.get_channel(channel_id) or await self.fetch_channel(channel_id)
+            )
             await channel.send(
-                content=f"<@{target_id}>",
+                content=f"<@{int(row['target_id'])}>",
                 embed=embed,
                 allowed_mentions=discord.AllowedMentions(users=True),
             )
-            return "sent"
+            return True
         except Exception:
             logger.exception(
-                "Reminder %s: channel fallback to %d failed", row["id"], channel_id
+                "Reminder %s: channel send to %d failed", row["id"], channel_id
             )
-            return "failed"
+        return False
 
     async def reminder_monitor(self) -> None:
         await asyncio.sleep(5)  # let startup settle
@@ -572,6 +621,9 @@ class ReminderMixin:
 
 
 __all__ = [
+    "DELIVERY_DM",
+    "DELIVERY_MODES",
+    "DELIVERY_PUBLIC",
     "MAX_MESSAGE_LENGTH",
     "REMINDER_MAX_PENDING_PER_USER",
     "ReminderMixin",
