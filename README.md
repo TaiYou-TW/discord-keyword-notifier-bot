@@ -279,7 +279,7 @@ Bot 會即時記錄每則訊息與每個表情回應（reaction）中的表情�
 3. **雲端備援**：轉錄服務未設定、連不上、排隊已滿（429）、job 失敗或超過 `TRANSCRIBE_JOB_TIMEOUT`，
    Bot 會在 VPS 上自己用 `yt-dlp` 抓人工字幕，沒有字幕才下載音檔，用 `ffmpeg` 轉成 16kHz 單聲道 opus 並切段，
    再交給 Groq（`whisper-large-v3-turbo`）轉錄。有 `RECORDING_COOKIE_FILE` 時會帶上 cookies，以防機房 IP 被 YouTube 擋。
-4. **摘要**：逐字稿交給 `SUMMARY_MODEL`（預設 `gpt-5-nano`）產生摘要。
+4. **摘要**：逐字稿交給 `SUMMARY_MODEL`（預設 `gpt-6-luna`）產生摘要。
 5. **回覆**：摘要 ≤ 4096 字用 embed 回覆，更長則改傳 `.md` 附檔。超過 Discord 15 分鐘的互動期限時，改發到該頻道。
 
 OpenAI 與 Groq 都透過 OpenAI 相容 SDK 呼叫，只差 `base_url` 與金鑰。
@@ -290,8 +290,8 @@ OpenAI 與 Groq 都透過 OpenAI 相容 SDK 呼叫，只差 `base_url` 與金鑰
 | --- | --- | --- |
 | `OPENAI_API_KEY` | 摘要用的 OpenAI 金鑰（必填） | 空 |
 | `OPENAI_BASE_URL` | 摘要 API 端點 | `https://api.openai.com/v1` |
-| `SUMMARY_MODEL` | 摘要模型 | `gpt-5-nano` |
-| `SUMMARY_REASONING_EFFORT` | 推理模型的 `reasoning_effort`（`minimal`/`low`/`medium`/`high`）；空白則不送此參數（非推理模型或不支援的 provider） | `low` |
+| `SUMMARY_MODEL` | 摘要模型 | `gpt-6-luna` |
+| `SUMMARY_REASONING_EFFORT` | 推理模型的 `reasoning_effort`；`gpt-6-luna` 支援 `none`/`low`/`medium`/`high`/`xhigh`/`max`（gpt-5 系列是 `minimal` 而非 `none`）。推理 token 以 output 計費，設 `none` 最省；空白則不送此參數（非推理模型或不支援的 provider） | `low` |
 | `SUMMARY_MAX_TRANSCRIPT_CHARS` | 逐字稿超過此字數先截斷再摘要 | `200000` |
 | `TRANSCRIBE_URL` | 轉錄服務位址，如 `http://100.x.y.z:8000`；空白則一律走 Groq | 空 |
 | `TRANSCRIBE_TOKEN` | 轉錄服務的 bearer token（與服務端 `TRANSCRIBE_TOKEN` 相同） | 空 |
