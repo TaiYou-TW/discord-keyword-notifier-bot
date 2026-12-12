@@ -45,6 +45,10 @@ docker compose up --build
 - `/record_delete <filename> [from_cloud]`：刪除錄影檔，可選擇一併從雲端刪除（管理員專用）
 - `/summarize <url> [lang] [transcript]`：摘要 YouTube 影片，可附上完整逐字稿
 - `/summarize_audio [file] [url] [lang] [transcript]`：摘要上傳的音檔，或 Google Drive／Dropbox 連結
+- `/draw <options> [count]`：抽籤，從候選項目中隨機抽出指定數量
+- `/remind <user> <time> [message]`：在指定時間提醒某個人（私訊，關不到就回原頻道）
+- `/remind_list`：查看你設定的、以及別人設給你的提醒
+- `/remind_cancel <reminder_id>`：取消一則還沒送出的提醒（支援自動完成）
 - Twitter Profile 新推文推播到指定 Discord 頻道（可選）
 - YouTube 社群貼文（Community Post）推播到指定 Discord 頻道（可選）
 
@@ -312,3 +316,83 @@ OpenAI 與 Groq 都透過 OpenAI 相容 SDK 呼叫，只差 `base_url` 與金鑰
 - **相依套件**：新增了 `openai`（`requirements.txt`），更新後需 `docker compose up -d --build`。
   備援路徑使用的 `yt-dlp`、`ffmpeg`、`deno` 已在 Docker image 內。
 - **並行**：VPS 上的備援下載／轉檔一次只跑一支，避免小主機被塞爆。
+
+## 🎲 抽籤 `/draw`
+
+```
+/draw options:蘋果,香蕉,橘子 count:2
+```
+
+- 分隔符號：`,`、`，`、`、`、`;`、`；`、換行都可以。整串都沒有分隔符號時改用空白切，
+  所以 `A B C` 也會得到三個項目；想保留「Alice Wang」這種含空白的名字就用逗號分隔。
+- 重複的項目會保留，等於多一張籤。
+- 不重複抽出，`count` 不能大於候選數量。上限 100 個項目、單項 100 字。
+- 結果是公開的（抽籤只有自己看得到就沒有意義了），用 `SystemRandom`（作業系統 CSPRNG）抽。
+
+## ⏰ 提醒 `/remind`
+
+```
+/remind user:@someone time:30m message:記得交週報
+/remind user:@me time:明天 9:00
+/remind user:@someone time:12/25 20:00 message:聖誕節
+```
+
+支援的時間寫法：
+
+| 類型 | 例子 |
+| --- | --- |
+| 相對時間 | `30m`、`2h`、`1h30m`、`45s`、`3天`、`1週`、`30分鐘後`、`半小時` |
+| 今天／明天／後天 | `明天 9:00`、`後天 下午3點`、`大後天 8:30`、`明天`（預設早上 9 點） |
+| 指定日期 | `12/25 20:00`、`2027-01-01 00:30`、`12月25日 晚上8點`、`12-25`（預設早上 9 點） |
+| 只給時間 | `21:30`、`晚上9點半`、`3pm`、`中午12點`（已經過了就算隔天） |
+
+- **時區**由 `REMINDER_TIMEZONE` 決定（預設 `Asia/Taipei`），時間在資料庫裡存 UTC epoch。
+  顯示一律用 Discord 的 `<t:...>` 標記，每個人看到的都是自己的時區。
+- 提醒走**私訊**；對方關閉私訊時改回當初設定的頻道並 tag 他。
+- **重開不會掉**：提醒存在 SQLite `reminders` 表，Bot 離線期間到期的提醒會在重新上線後補送，
+  並標記「延遲送達」。
+- 幫別人設的提醒，**確認訊息是公開的**（提醒自己才是 ephemeral），避免被拿來偷偷灌私訊。
+  另外只能提醒同伺服器的成員，且每人未送出的提醒上限 `REMINDER_MAX_PENDING_PER_USER` 則。
+
+### 查看與取消
+
+```
+/remind_list
+/remind_cancel reminder_id:3
+```
+
+- `/remind_list` 分兩區列出：**你設定的**（含設給別人的）和**別人設給你的**，都只有自己看得到。
+- `/remind_cancel` 的編號有自動完成，直接從清單選即可，不用記號碼。
+- **設定者和被提醒的人都可以取消**：沒有人應該被迫收下別人排給他的提醒。
+- 已經送出或已取消的提醒會回報狀態而不是默默失敗；不屬於你的編號一律回「找不到」，
+  不會洩漏那個編號是否存在。
+
+### 環境變數
+
+| 變數 | 說明 | 預設 |
+| --- | --- | --- |
+| `REMINDER_TIMEZONE` | 解讀使用者輸入時間的時區（IANA 名稱） | `Asia/Taipei` |
+| `REMINDER_POLL_INTERVAL` | 掃描到期提醒的間隔（秒），也是最差延遲 | `20` |
+| `REMINDER_MAX_PENDING_PER_USER` | 每人同時存在的未送出提醒上限 | `20` |
+| `REMINDER_MAX_DAYS_AHEAD` | 最多可設定幾天後的提醒 | `365` |
+
+### 注意事項
+
+- **沒有新的相依套件**：時區用 Python 內建的 `zoneinfo`，`python:3.12-slim` 已內含 IANA
+  時區資料庫（已實測）。`REMINDER_TIMEZONE` 填了不存在的時區會退回 UTC 並在 log 留 warning。
+- 別和關鍵字訂閱搞混：關鍵字是 `/notify_*`，提醒是 `/remind_*`，兩者無關。
+
+## 🧪 測試
+
+```bash
+pip install -r requirements.txt -r requirements-dev.txt
+pytest
+```
+
+- 測試在 `tests/`，純離線：不連 Discord、不打任何外部 API、不碰正式資料庫
+  （`tests/conftest.py` 會把 `DB_PATH` 指到暫存檔，需要 SQLite 的測試各自用 `tmp_path`）。
+- 涵蓋 `/draw` 的分隔與上限、`/remind` 的時間解析（含所有該被拒絕的輸入）、提醒的儲存／
+  取消權限／佇列與送達（私訊、頻道 fallback、延遲標記、重啟回收），以及所有 slash 指令
+  的註冊與參數型別。
+- `conftest.py` 在缺少 `python-dotenv` 時會自動塞一個 stub，所以不完整的開發用 venv 也跑得動。
+- CI：每次 push 到 `main` 和每個 PR 都會跑（見 `.github/workflows/ci.yml`）。

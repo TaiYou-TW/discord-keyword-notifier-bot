@@ -8,6 +8,7 @@ from config import (
     HOLODEX_POLL_INTERVAL,
     MEMBERSHIP_CHECK_INTERVAL,
     RECORDING_RETENTION_DAYS,
+    REMINDER_POLL_INTERVAL,
     TWITTER_NOTIFY_CHANNEL_ID,
     TWITTER_POLL_INTERVAL,
     TWITTER_SCREEN_NAMES,
@@ -89,6 +90,12 @@ async def on_ready():
             bot.recording_cleanup_task = bot.loop.create_task(
                 bot.recording_cleanup_monitor()
             )
+
+    logger.info(
+        "Starting reminder delivery loop (poll every %ds)", REMINDER_POLL_INTERVAL
+    )
+    if bot.reminder_monitor_task is None or bot.reminder_monitor_task.done():
+        bot.reminder_monitor_task = bot.loop.create_task(bot.reminder_monitor())
 
 
 @bot.event
