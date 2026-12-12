@@ -381,3 +381,18 @@ OpenAI 與 Groq 都透過 OpenAI 相容 SDK 呼叫，只差 `base_url` 與金鑰
 - **沒有新的相依套件**：時區用 Python 內建的 `zoneinfo`，`python:3.12-slim` 已內含 IANA
   時區資料庫（已實測）。`REMINDER_TIMEZONE` 填了不存在的時區會退回 UTC 並在 log 留 warning。
 - 別和關鍵字訂閱搞混：關鍵字是 `/notify_*`，提醒是 `/remind_*`，兩者無關。
+
+## 🧪 測試
+
+```bash
+pip install -r requirements.txt -r requirements-dev.txt
+pytest
+```
+
+- 測試在 `tests/`，純離線：不連 Discord、不打任何外部 API、不碰正式資料庫
+  （`tests/conftest.py` 會把 `DB_PATH` 指到暫存檔，需要 SQLite 的測試各自用 `tmp_path`）。
+- 涵蓋 `/draw` 的分隔與上限、`/remind` 的時間解析（含所有該被拒絕的輸入）、提醒的儲存／
+  取消權限／佇列與送達（私訊、頻道 fallback、延遲標記、重啟回收），以及所有 slash 指令
+  的註冊與參數型別。
+- `conftest.py` 在缺少 `python-dotenv` 時會自動塞一個 stub，所以不完整的開發用 venv 也跑得動。
+- CI：每次 push 到 `main` 和每個 PR 都會跑（見 `.github/workflows/ci.yml`）。
