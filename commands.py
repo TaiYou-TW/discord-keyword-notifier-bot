@@ -3,6 +3,8 @@ import io
 import os
 import re
 import sqlite3
+from datetime import datetime
+
 import discord
 from discord import app_commands
 
@@ -18,6 +20,7 @@ from config import (
 from draw import DrawError, draw_winners, parse_draw_options
 from reminder import (
     MAX_MESSAGE_LENGTH as REMINDER_MAX_MESSAGE_LENGTH,
+    TZ as REMINDER_TZ,
     ReminderTimeError,
     parse_reminder_time,
 )
@@ -1941,13 +1944,13 @@ async def draw(interaction: discord.Interaction, options: str, count: int = 1):
     )
 
 
-@bot.tree.command(name="notify", description="設定提醒：在指定時間提醒某個人")
+@bot.tree.command(name="remind", description="設定提醒：在指定時間提醒某個人")
 @app_commands.describe(
     user="要提醒的對象",
     time="時間，例如 30m、1h30m、明天 9:00、12/25 20:00、晚上9點半",
     message="提醒內容（可留空）",
 )
-async def notify(
+async def remind(
     interaction: discord.Interaction,
     user: discord.User,
     time: str,
@@ -2030,7 +2033,7 @@ async def notify(
     )
     embed.add_field(name="對象", value=user.mention, inline=True)
     embed.add_field(name="時間", value=f"<t:{due_ts}:F>（<t:{due_ts}:R>）", inline=False)
-    embed.set_footer(text=f"提醒編號 #{reminder_id}")
+    embed.set_footer(text=f"提醒編號 #{reminder_id}｜用 /remind_cancel 取消")
 
     # Reminders aimed at someone else are confirmed in public, so setting one
     # for another person is never a silent action.
@@ -2043,4 +2046,143 @@ async def notify(
         user,
         user.id,
         due_ts,
+    )
+
+
+def _reminder_choice_label(row: dict, viewer_id: int) -> str:
+    """One-line label for a reminder, from ``viewer_id``'s point of view."""
+    due = datetime.fromtimestamp(int(row["due_ts"]), tz=REMINDER_TZ)
+    target_id = int(row["target_id"])
+    if target_id == viewer_id:
+        who = "你" if int(row["creator_id"]) == viewer_id else "你（他人設定）"
+    else:
+        target = bot.get_user(target_id)
+        who = f"→ {target.name if target else target_id}"
+    body = (row["message"] or "（無內容）").replace("\n", " ")
+    return f"#{row['id']} {due:%m/%d %H:%M} {who} {body}"
+
+
+async def _pending_reminder_autocomplete(
+    interaction: discord.Interaction, current: str
+) -> list[app_commands.Choice[int]]:
+    """Autocomplete over the caller's cancellable reminders (value = id)."""
+    try:
+        rows = await asyncio.to_thread(
+            bot.list_reminders_sync, interaction.user.id
+        )
+    except Exception:
+        logger.exception("Reminder autocomplete failed")
+        return []
+    current = (current or "").lower()
+    choices: list[app_commands.Choice[int]] = []
+    for row in rows:
+        if row["status"] != "pending":
+            continue
+        label = _reminder_choice_label(row, interaction.user.id)
+        if current and current not in label.lower():
+            continue
+        choices.append(app_commands.Choice(name=label[:100], value=int(row["id"])))
+        if len(choices) >= 25:
+            break
+    return choices
+
+
+@bot.tree.command(name="remind_list", description="查看你設定的、以及別人設給你的提醒")
+async def remind_list(interaction: discord.Interaction):
+    await interaction.response.defer(ephemeral=True)
+
+    try:
+        rows = await asyncio.to_thread(
+            bot.list_reminders_sync, interaction.user.id
+        )
+    except Exception:
+        logger.exception(
+            "Failed to list reminders for %s(%d)",
+            interaction.user,
+            interaction.user.id,
+        )
+        await interaction.followup.send("❌ 讀取提醒失敗，請稍後再試。", ephemeral=True)
+        return
+
+    if not rows:
+        await interaction.followup.send(
+            "你目前沒有任何待送出的提醒。用 `/remind` 設定一個吧。", ephemeral=True
+        )
+        return
+
+    uid = interaction.user.id
+    mine = [row for row in rows if int(row["creator_id"]) == uid]
+    for_me = [
+        row
+        for row in rows
+        if int(row["target_id"]) == uid and int(row["creator_id"]) != uid
+    ]
+
+    lines: list[str] = []
+    if mine:
+        lines.append("**你設定的**")
+        for row in mine:
+            target = (
+                "你自己"
+                if int(row["target_id"]) == uid
+                else f"<@{int(row['target_id'])}>"
+            )
+            body = (row["message"] or "（無內容）").replace("\n", " ")
+            lines.append(
+                f"`#{row['id']}` <t:{int(row['due_ts'])}:f>（<t:{int(row['due_ts'])}:R>）"
+                f" → {target}\n　{body}"
+            )
+    if for_me:
+        if lines:
+            lines.append("")
+        lines.append("**別人設給你的**")
+        for row in for_me:
+            body = (row["message"] or "（無內容）").replace("\n", " ")
+            lines.append(
+                f"`#{row['id']}` <t:{int(row['due_ts'])}:f>（<t:{int(row['due_ts'])}:R>）"
+                f" ← <@{int(row['creator_id'])}>\n　{body}"
+            )
+
+    await _send_paginated_lines(
+        interaction,
+        f"⏰ 待送出的提醒（{len(rows)} 則）",
+        lines,
+        footer="用 `/remind_cancel` 取消其中一則。",
+    )
+
+
+@bot.tree.command(name="remind_cancel", description="取消一則還沒送出的提醒")
+@app_commands.describe(reminder_id="要取消的提醒編號（見 /remind_list，可直接選）")
+@app_commands.autocomplete(reminder_id=_pending_reminder_autocomplete)
+async def remind_cancel(interaction: discord.Interaction, reminder_id: int):
+    try:
+        outcome = await asyncio.to_thread(
+            bot.cancel_reminder_sync, reminder_id, interaction.user.id
+        )
+    except Exception:
+        logger.exception(
+            "Failed to cancel reminder #%d for %s(%d)",
+            reminder_id,
+            interaction.user,
+            interaction.user.id,
+        )
+        await interaction.response.send_message(
+            "❌ 取消提醒失敗，請稍後再試。", ephemeral=True
+        )
+        return
+
+    replies = {
+        "cancelled": f"✅ 已取消提醒 `#{reminder_id}`。",
+        "already_done": f"⚠️ 提醒 `#{reminder_id}` 已經送出或已取消了。",
+        "not_found": f"❌ 找不到提醒 `#{reminder_id}`，或那不是你能取消的提醒。",
+    }
+    await interaction.response.send_message(
+        replies.get(outcome, replies["not_found"]), ephemeral=True
+    )
+    logger.info(
+        "Reminder #%d cancel by %s(%d) -> %s",
+        reminder_id,
+        interaction.user,
+        interaction.user.id,
+        outcome,
     )

@@ -1,4 +1,4 @@
-"""Scheduled reminders (``/notify``).
+"""Scheduled reminders (``/remind``, ``/remind_list``, ``/remind_cancel``).
 
 A reminder is one row in the ``reminders`` table: who to ping, when, what to
 say, and where it was set up. ``reminder_monitor`` polls for due rows every
@@ -365,6 +365,55 @@ class ReminderMixin:
                 (creator_id,),
             ).fetchone()
             return int(row[0]) if row else 0
+        finally:
+            conn.close()
+
+    def list_reminders_sync(self, user_id: int) -> list[dict]:
+        """Outstanding reminders this user set, or that are aimed at them."""
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        try:
+            return [
+                dict(row)
+                for row in conn.execute(
+                    "SELECT * FROM reminders "
+                    "WHERE (creator_id = ? OR target_id = ?) "
+                    "AND status IN ('pending', 'sending') "
+                    "ORDER BY due_ts",
+                    (user_id, user_id),
+                )
+            ]
+        finally:
+            conn.close()
+
+    def cancel_reminder_sync(self, reminder_id: int, user_id: int) -> str:
+        """Cancel one reminder; returns why it could or couldn't be done.
+
+        Either side may cancel: the person who set it, and the person it is
+        aimed at -- nobody should be stuck receiving a ping someone else
+        scheduled at them.
+        """
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        try:
+            row = conn.execute(
+                "SELECT creator_id, target_id, status FROM reminders WHERE id = ?",
+                (reminder_id,),
+            ).fetchone()
+            if row is None:
+                return "not_found"
+            if user_id not in (int(row["creator_id"]), int(row["target_id"])):
+                # Don't confirm the id exists to someone unrelated to it.
+                return "not_found"
+            if row["status"] != "pending":
+                return "already_done"
+            conn.execute(
+                "UPDATE reminders SET status = 'cancelled' "
+                "WHERE id = ? AND status = 'pending'",
+                (reminder_id,),
+            )
+            conn.commit()
+            return "cancelled"
         finally:
             conn.close()
 

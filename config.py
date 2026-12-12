@@ -205,7 +205,7 @@ GROQ_TRANSCRIBE_MODEL = os.getenv("GROQ_TRANSCRIBE_MODEL", "whisper-large-v3-tur
 # ~7 MB per 30 min) to stay under Groq's upload size limit.
 GROQ_CHUNK_SECONDS = int(os.getenv("GROQ_CHUNK_SECONDS", "1800"))
 
-# Reminders (/notify). Times users type are interpreted in this timezone --
+# Reminders (/remind). Times users type are interpreted in this timezone --
 # the container itself runs on UTC, so leaving this unset would silently shift
 # every "15:00" by 8 hours. Must be an IANA name; an unknown one falls back to
 # UTC with a warning (see reminder.py).

@@ -46,7 +46,9 @@ docker compose up --build
 - `/summarize <url> [lang] [transcript]`：摘要 YouTube 影片，可附上完整逐字稿
 - `/summarize_audio [file] [url] [lang] [transcript]`：摘要上傳的音檔，或 Google Drive／Dropbox 連結
 - `/draw <options> [count]`：抽籤，從候選項目中隨機抽出指定數量
-- `/notify <user> <time> [message]`：在指定時間提醒某個人（私訊，關不到就回原頻道）
+- `/remind <user> <time> [message]`：在指定時間提醒某個人（私訊，關不到就回原頻道）
+- `/remind_list`：查看你設定的、以及別人設給你的提醒
+- `/remind_cancel <reminder_id>`：取消一則還沒送出的提醒（支援自動完成）
 - Twitter Profile 新推文推播到指定 Discord 頻道（可選）
 - YouTube 社群貼文（Community Post）推播到指定 Discord 頻道（可選）
 
@@ -327,12 +329,12 @@ OpenAI 與 Groq 都透過 OpenAI 相容 SDK 呼叫，只差 `base_url` 與金鑰
 - 不重複抽出，`count` 不能大於候選數量。上限 100 個項目、單項 100 字。
 - 結果是公開的（抽籤只有自己看得到就沒有意義了），用 `SystemRandom`（作業系統 CSPRNG）抽。
 
-## ⏰ 提醒 `/notify`
+## ⏰ 提醒 `/remind`
 
 ```
-/notify user:@someone time:30m message:記得交週報
-/notify user:@me time:明天 9:00
-/notify user:@someone time:12/25 20:00 message:聖誕節
+/remind user:@someone time:30m message:記得交週報
+/remind user:@me time:明天 9:00
+/remind user:@someone time:12/25 20:00 message:聖誕節
 ```
 
 支援的時間寫法：
@@ -352,6 +354,19 @@ OpenAI 與 Groq 都透過 OpenAI 相容 SDK 呼叫，只差 `base_url` 與金鑰
 - 幫別人設的提醒，**確認訊息是公開的**（提醒自己才是 ephemeral），避免被拿來偷偷灌私訊。
   另外只能提醒同伺服器的成員，且每人未送出的提醒上限 `REMINDER_MAX_PENDING_PER_USER` 則。
 
+### 查看與取消
+
+```
+/remind_list
+/remind_cancel reminder_id:3
+```
+
+- `/remind_list` 分兩區列出：**你設定的**（含設給別人的）和**別人設給你的**，都只有自己看得到。
+- `/remind_cancel` 的編號有自動完成，直接從清單選即可，不用記號碼。
+- **設定者和被提醒的人都可以取消**：沒有人應該被迫收下別人排給他的提醒。
+- 已經送出或已取消的提醒會回報狀態而不是默默失敗；不屬於你的編號一律回「找不到」，
+  不會洩漏那個編號是否存在。
+
 ### 環境變數
 
 | 變數 | 說明 | 預設 |
@@ -365,4 +380,4 @@ OpenAI 與 Groq 都透過 OpenAI 相容 SDK 呼叫，只差 `base_url` 與金鑰
 
 - **沒有新的相依套件**：時區用 Python 內建的 `zoneinfo`，`python:3.12-slim` 已內含 IANA
   時區資料庫（已實測）。`REMINDER_TIMEZONE` 填了不存在的時區會退回 UTC 並在 log 留 warning。
-- `/notify` 和既有的 `/notify_add`／`/notify_list` 等關鍵字訂閱指令是**不同功能**，只是名字相鄰。
+- 別和關鍵字訂閱搞混：關鍵字是 `/notify_*`，提醒是 `/remind_*`，兩者無關。
