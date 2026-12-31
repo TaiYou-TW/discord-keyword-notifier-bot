@@ -64,7 +64,18 @@ class MyBot(
         intents = discord.Intents.default()
         intents.message_content = True
         intents.members = True
-        super().__init__(intents=intents)
+        super().__init__(
+            intents=intents,
+            # Never ping @everyone, @here or a role unless a send names it.
+            # The bot may hold "Mention @everyone" (role reminders need it),
+            # and plenty of what it posts carries outside text -- a video
+            # title in a long /summarize, for one -- that must not turn into
+            # a mass ping. Role reminders pass their own allowed_mentions,
+            # which override this per message.
+            allowed_mentions=discord.AllowedMentions(
+                everyone=False, roles=False, users=True, replied_user=True
+            ),
+        )
         self.tree = app_commands.CommandTree(self)
         self.db_path = DB_PATH
 
