@@ -22,9 +22,13 @@ from reminder import (
     DELIVERY_DM,
     DELIVERY_PUBLIC,
     MAX_MESSAGE_LENGTH as REMINDER_MAX_MESSAGE_LENGTH,
+    TARGET_ROLE,
+    TARGET_USER,
     TZ as REMINDER_TZ,
     ReminderTimeError,
     parse_reminder_time,
+    role_mention_text,
+    role_target_error,
 )
 
 # How each delivery mode is labelled back to users.
@@ -1952,12 +1956,42 @@ async def draw(interaction: discord.Interaction, options: str, count: int = 1):
     )
 
 
-@bot.tree.command(name="remind", description="設定提醒：在指定時間提醒某個人")
+def _role_reminder_error(
+    interaction: discord.Interaction,
+    role: discord.Role,
+    delivery: app_commands.Choice[str] | None,
+) -> str | None:
+    """Why ``role`` can't be the target of a reminder set here, or ``None``."""
+    if interaction.guild is None:
+        return "身分組只能在伺服器裡提醒。"
+    if delivery is not None and delivery.value == DELIVERY_DM:
+        return "身分組沒辦法私訊，只能在這個頻道公開 tag。把 delivery 留空就好。"
+    # A post in this channel is the only route a role reminder has, so a
+    # channel the bot can't write in is refused now rather than failing later.
+    bot_perms = interaction.app_permissions
+    can_send = (
+        bot_perms.send_messages_in_threads
+        if isinstance(interaction.channel, discord.Thread)
+        else bot_perms.send_messages
+    )
+    if not (bot_perms.view_channel and can_send and bot_perms.embed_links):
+        return (
+            "Bot 在這個頻道不能發訊息（或不能嵌入連結），到時候沒辦法在這裡 tag。"
+            "請換個頻道，或請管理員調整 Bot 的權限。"
+        )
+    return role_target_error(
+        role,
+        author_can_mention_everyone=interaction.permissions.mention_everyone,
+        bot_can_mention_everyone=bot_perms.mention_everyone,
+    )
+
+
+@bot.tree.command(name="remind", description="設定提醒：在指定時間提醒某個人或某個身分組")
 @app_commands.describe(
-    user="要提醒的對象",
+    target="要提醒誰：某個人，或一個身分組（@everyone 只會通知看得到這個頻道的人）",
     time="時間，例如 30m、1h30m、明天 9:00、12/25 20:00、晚上9點半",
     message="提醒內容（可留空）",
-    delivery="怎麼提醒（可留空，預設私訊）",
+    delivery="怎麼提醒（可留空，預設私訊；身分組一律在這個頻道公開 tag）",
 )
 @app_commands.choices(
     delivery=[
@@ -1967,34 +2001,44 @@ async def draw(interaction: discord.Interaction, options: str, count: int = 1):
 )
 async def remind(
     interaction: discord.Interaction,
-    user: discord.User,
+    target: discord.Member | discord.User | discord.Role,
     time: str,
     message: str = "",
     delivery: app_commands.Choice[str] | None = None,
 ):
-    mode = delivery.value if delivery is not None else DELIVERY_DM
-    if user.bot:
-        await interaction.response.send_message(
-            "❌ 不能提醒機器人。", ephemeral=True
-        )
-        return
-
-    is_self = user.id == interaction.user.id
-
-    # Keep the bot from being used to DM strangers: outside a shared server you
-    # may only remind yourself, and inside one the target must be a member.
-    if interaction.guild is None:
-        if not is_self:
+    if isinstance(target, discord.Role):
+        error = _role_reminder_error(interaction, target, delivery)
+        if error:
+            await interaction.response.send_message(f"❌ {error}", ephemeral=True)
+            return
+        # A role has no DMs: its reminder is always a post in this channel.
+        target_type, mode, is_self = TARGET_ROLE, DELIVERY_PUBLIC, False
+    else:
+        if target.bot:
             await interaction.response.send_message(
-                "❌ 在私訊只能提醒你自己。要提醒別人請到共同的伺服器中使用。",
-                ephemeral=True,
+                "❌ 不能提醒機器人。", ephemeral=True
             )
             return
-    elif not is_self and interaction.guild.get_member(user.id) is None:
-        await interaction.response.send_message(
-            "❌ 只能提醒這個伺服器裡的成員。", ephemeral=True
-        )
-        return
+
+        is_self = target.id == interaction.user.id
+
+        # Keep the bot from being used to DM strangers: outside a shared server
+        # you may only remind yourself, and inside one the target must be a
+        # member.
+        if interaction.guild is None:
+            if not is_self:
+                await interaction.response.send_message(
+                    "❌ 在私訊只能提醒你自己。要提醒別人請到共同的伺服器中使用。",
+                    ephemeral=True,
+                )
+                return
+        elif not is_self and interaction.guild.get_member(target.id) is None:
+            await interaction.response.send_message(
+                "❌ 只能提醒這個伺服器裡的成員。", ephemeral=True
+            )
+            return
+        target_type = TARGET_USER
+        mode = delivery.value if delivery is not None else DELIVERY_DM
 
     message = message.strip()
     if len(message) > REMINDER_MAX_MESSAGE_LENGTH:
@@ -2027,12 +2071,13 @@ async def remind(
         reminder_id = await asyncio.to_thread(
             bot.add_reminder_sync,
             creator_id=interaction.user.id,
-            target_id=user.id,
+            target_id=target.id,
             guild_id=interaction.guild.id if interaction.guild else 0,
             channel_id=interaction.channel_id or 0,
             message=message,
             due_ts=due_ts,
             delivery=mode,
+            target_type=target_type,
         )
     except Exception:
         logger.exception(
@@ -2049,21 +2094,36 @@ async def remind(
         color=0x2ECC71,
         timestamp=interaction.created_at,
     )
-    embed.add_field(name="對象", value=user.mention, inline=True)
+    is_role = target_type == TARGET_ROLE
+    # Mentions inside an embed never ping, so this confirmation is safe even
+    # for @everyone.
+    target_text = role_mention_text(target) if is_role else target.mention
+    embed.add_field(name="對象", value=target_text, inline=True)
     embed.add_field(name="方式", value=_DELIVERY_LABELS[mode], inline=True)
     embed.add_field(name="時間", value=f"<t:{due_ts}:F>（<t:{due_ts}:R>）", inline=False)
+    if is_role:
+        # Discord only notifies people who can see the channel a mention is
+        # posted in; say so, since "@everyone" reads like the whole server.
+        channel = f"<#{interaction.channel_id}>"
+        audience = (
+            f"所有看得到 {channel} 的成員（不是整個伺服器）"
+            if target.is_default()
+            else f"{target_text} 裡看得到 {channel} 的成員"
+        )
+        embed.add_field(name="會通知", value=audience, inline=False)
     embed.set_footer(text=f"提醒編號 #{reminder_id}｜用 /remind_cancel 取消")
 
     # Reminders aimed at someone else are confirmed in public, so setting one
-    # for another person is never a silent action.
+    # for another person -- or a whole role -- is never a silent action.
     await interaction.response.send_message(embed=embed, ephemeral=is_self)
     logger.info(
-        "Reminder #%d set by %s(%d) for %s(%d) at %d via %s",
+        "Reminder #%d set by %s(%d) for %s %s(%d) at %d via %s",
         reminder_id,
         interaction.user,
         interaction.user.id,
-        user,
-        user.id,
+        target_type,
+        target,
+        target.id,
         due_ts,
         mode,
     )
@@ -2073,7 +2133,9 @@ def _reminder_choice_label(row: dict, viewer_id: int) -> str:
     """One-line label for a reminder, from ``viewer_id``'s point of view."""
     due = datetime.fromtimestamp(int(row["due_ts"]), tz=REMINDER_TZ)
     target_id = int(row["target_id"])
-    if target_id == viewer_id:
+    if row.get("target_type") == TARGET_ROLE:
+        who = f"→ {bot.reminder_role_label(row)}"
+    elif target_id == viewer_id:
         who = "你" if int(row["creator_id"]) == viewer_id else "你（他人設定）"
     else:
         target = bot.get_user(target_id)
@@ -2142,11 +2204,15 @@ async def remind_list(interaction: discord.Interaction):
     if mine:
         lines.append("**你設定的**")
         for row in mine:
-            target = (
-                "你自己"
-                if int(row["target_id"]) == uid
-                else f"<@{int(row['target_id'])}>"
-            )
+            if row.get("target_type") == TARGET_ROLE:
+                # Plain text, escaped: a literal "@everyone" here must not ping.
+                target = discord.utils.escape_markdown(
+                    discord.utils.escape_mentions(bot.reminder_role_label(row))
+                )
+            elif int(row["target_id"]) == uid:
+                target = "你自己"
+            else:
+                target = f"<@{int(row['target_id'])}>"
             body = (row["message"] or "（無內容）").replace("\n", " ")
             mode = _DELIVERY_LABELS.get(row["delivery"], row["delivery"])
             lines.append(

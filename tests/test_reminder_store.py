@@ -331,8 +331,49 @@ def test_delivery_column_is_added_to_an_existing_table(tmp_path):
     rows = bot.list_reminders_sync(ALICE)
     assert len(rows) == 1
     assert rows[0]["message"] == "舊的提醒"
-    # Everything that existed before the option was a DM.
+    # Everything that existed before the option was a DM to a user.
     assert rows[0]["delivery"] == DELIVERY_DM
+    assert rows[0]["target_type"] == "user"
+
+
+def test_target_type_column_is_added_to_a_table_with_delivery(tmp_path):
+    """A database from the version that added delivery, but not roles."""
+    import sqlite3
+
+    db = tmp_path / "with_delivery.db"
+    conn = sqlite3.connect(str(db))
+    conn.execute(
+        """
+        CREATE TABLE reminders (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            creator_id INTEGER NOT NULL,
+            target_id INTEGER NOT NULL,
+            guild_id INTEGER NOT NULL DEFAULT 0,
+            channel_id INTEGER NOT NULL DEFAULT 0,
+            message TEXT NOT NULL DEFAULT '',
+            due_ts INTEGER NOT NULL,
+            created_ts INTEGER NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending',
+            delivery TEXT NOT NULL DEFAULT 'dm'
+        )
+        """
+    )
+    conn.execute(
+        "INSERT INTO reminders "
+        "(creator_id, target_id, message, due_ts, created_ts, delivery) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (ALICE, BOB, "公開的", int(time.time()) + 600, int(time.time()), "public"),
+    )
+    conn.commit()
+
+    bot = make_reminder_bot(db)
+    conn.close()
+
+    [row] = bot.list_reminders_sync(BOB)
+    assert row["delivery"] == DELIVERY_PUBLIC  # untouched
+    assert row["target_type"] == "user"
+    # Still the target's to cancel, as before the migration.
+    assert bot.cancel_reminder_sync(row["id"], BOB) == "cancelled"
 
 
 def test_migration_is_idempotent(tmp_path):
@@ -347,3 +388,4 @@ def test_migration_is_idempotent(tmp_path):
     columns = [r[1] for r in conn.execute("PRAGMA table_info(reminders)")]
     conn.close()
     assert columns.count("delivery") == 1
+    assert columns.count("target_type") == 1
