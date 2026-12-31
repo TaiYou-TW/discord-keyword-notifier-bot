@@ -46,6 +46,10 @@ class FakeUser:
         self.refuse_dm = refuse_dm
         self.dms: list[dict] = []
 
+    @property
+    def mention(self) -> str:
+        return f"<@{self.id}>"
+
     async def send(self, **kwargs):
         if self.refuse_dm:
             import discord
@@ -57,10 +61,63 @@ class FakeUser:
         self.dms.append(kwargs)
 
 
+def make_role(role_id: int, guild_id: int, name: str = "Team", mentionable: bool = True):
+    """A real discord.Role, built offline; an id equal to the guild's is @everyone.
+
+    Real rather than faked so a misspelt attribute in the code under test
+    fails here instead of in production.
+    """
+    import discord
+
+    return discord.Role(
+        guild=types.SimpleNamespace(id=guild_id),
+        state=None,
+        data={
+            "id": str(role_id),
+            "name": "@everyone" if role_id == guild_id else name,
+            "mentionable": mentionable,
+        },
+    )
+
+
+class FakeMember:
+    """A guild member whose Mention Everyone permission is fixed."""
+
+    def __init__(self, uid: int, mention_everyone: bool = False):
+        self.id = uid
+        self.mention_everyone = mention_everyone
+
+
+class FakeGuild:
+    """Roles and members; ``uncached`` members can only be fetched."""
+
+    def __init__(self, gid: int = 1, roles=(), members=(), uncached=()):
+        self.id = gid
+        self._roles = {role.id: role for role in roles}
+        self._members = {member.id: member for member in members}
+        self._uncached = {member.id: member for member in uncached}
+
+    def get_role(self, rid):
+        return self._roles.get(rid)
+
+    def get_member(self, uid):
+        return self._members.get(uid)
+
+    async def fetch_member(self, uid):
+        member = self._members.get(uid) or self._uncached.get(uid)
+        if member is None:
+            raise LookupError(f"no such member {uid}")
+        return member
+
+
 class FakeChannel:
-    def __init__(self, fail: bool = False):
+    def __init__(self, fail: bool = False, guild=None):
         self.fail = fail
+        self.guild = guild
         self.sent: list[dict] = []
+
+    def permissions_for(self, member):
+        return types.SimpleNamespace(mention_everyone=member.mention_everyone)
 
     async def send(self, **kwargs):
         if self.fail:
@@ -68,7 +125,7 @@ class FakeChannel:
         self.sent.append(kwargs)
 
 
-def make_reminder_bot(db_path, users=None, channel=None):
+def make_reminder_bot(db_path, users=None, channel=None, guild=None):
     """A minimal stand-in for MyBot carrying only ReminderMixin."""
     import sqlite3
 
@@ -79,9 +136,15 @@ def make_reminder_bot(db_path, users=None, channel=None):
             self.db_path = str(db_path)
             self.users = users if users is not None else {}
             self.channel = channel
+            self.guild = guild if guild is not None else getattr(channel, "guild", None)
 
         def get_user(self, uid):
             return self.users.get(uid)
+
+        def get_guild(self, gid):
+            if self.guild is not None and self.guild.id == gid:
+                return self.guild
+            return None
 
         async def fetch_user(self, uid):
             user = self.users.get(uid)

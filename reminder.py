@@ -13,6 +13,17 @@ channel as a mention, and only falls back to a DM if that fails. Either way
 there are two chances to land, so one closed DM or one deleted channel does
 not silently swallow a reminder.
 
+A reminder can also be aimed at a role, @everyone included
+(``target_type='role'``). A role has no DMs, so those are always posted in the
+origin channel -- and Discord only notifies members who can see the channel a
+mention is posted in, so @everyone in a private channel reaches that
+channel's members, not the whole server. Pinging a role the server has not
+made mentionable, or @everyone, takes the "Mention @everyone, @here and All
+Roles" permission: the creator is held to that when the reminder is set and
+again when it fires, so the bot never pings on anyone's behalf what they
+could not ping themselves. If the post cannot be made at all (channel or role
+deleted, no permission to send), the creator is told by DM instead.
+
 Times are parsed in ``REMINDER_TIMEZONE`` (default Asia/Taipei) and stored as
 UTC epoch seconds, so a container running on UTC still reads "15:00" the way
 the person who typed it meant it. Everything shown back to users goes through
@@ -47,7 +58,8 @@ REMINDER_SCHEMA = """
         due_ts INTEGER NOT NULL,
         created_ts INTEGER NOT NULL,
         status TEXT NOT NULL DEFAULT 'pending',
-        delivery TEXT NOT NULL DEFAULT 'dm'
+        delivery TEXT NOT NULL DEFAULT 'dm',
+        target_type TEXT NOT NULL DEFAULT 'user'
     )
 """
 
@@ -55,6 +67,19 @@ REMINDER_SCHEMA = """
 DELIVERY_DM = "dm"          # DM first, fall back to the origin channel
 DELIVERY_PUBLIC = "public"  # mention in the origin channel, fall back to DM
 DELIVERY_MODES = (DELIVERY_DM, DELIVERY_PUBLIC)
+
+# Who a reminder is for; target_id holds a user id or a role id to match.
+# A role id equal to its guild's id is @everyone.
+TARGET_USER = "user"
+TARGET_ROLE = "role"
+TARGET_TYPES = (TARGET_USER, TARGET_ROLE)
+
+# Columns added after the table first shipped. Each default is what every row
+# written before it already was -- a DM to a user -- so no backfill is needed.
+_ADDED_COLUMNS = (
+    ("delivery", "TEXT NOT NULL DEFAULT 'dm'"),
+    ("target_type", "TEXT NOT NULL DEFAULT 'user'"),
+)
 
 # Delivered this far past due means the bot was down; under it is poll jitter.
 LATE_DELIVERY_SECONDS = 300
@@ -317,6 +342,86 @@ def parse_reminder_time(
     return target
 
 
+# ---- role targets ----------------------------------------------------------
+
+# The permission's name as Discord's zh-TW client shows it.
+MENTION_EVERYONE_PERMISSION = "提及 @everyone、@here 和所有身分組"
+
+
+def role_ping_needs_permission(role) -> bool:
+    """Whether pinging ``role`` takes the Mention Everyone permission.
+
+    Discord's own rule: a role marked mentionable can be pinged by anyone;
+    any other role, and @everyone whatever its flag says, needs "Mention
+    @everyone, @here and All Roles" in the channel.
+    """
+    return role.is_default() or not role.mentionable
+
+
+def role_mention_text(role) -> str:
+    """The text that pings ``role``.
+
+    @everyone has to be written out literally: ``Role.mention`` gives
+    ``<@&guild_id>`` for it, which Discord does not treat as @everyone.
+    """
+    return "@everyone" if role.is_default() else f"<@&{role.id}>"
+
+
+def role_allowed_mentions(role, may_ping: bool) -> discord.AllowedMentions:
+    """Let a post ping exactly ``role`` -- or nothing, when it may not."""
+    if role.is_default():
+        return discord.AllowedMentions(
+            everyone=may_ping, users=False, roles=False, replied_user=False
+        )
+    return discord.AllowedMentions(
+        everyone=False,
+        users=False,
+        roles=[role] if may_ping else False,
+        replied_user=False,
+    )
+
+
+def role_target_error(
+    role, *, author_can_mention_everyone: bool, bot_can_mention_everyone: bool
+) -> str | None:
+    """Why a reminder may not ping ``role`` in this channel, or ``None``.
+
+    The rule is applied to both sides. Checking whoever sets the reminder
+    keeps the bot -- which may well hold the permission -- from being a way
+    around it; checking the bot catches a reminder that would post on time
+    yet quietly notify nobody. The message is user-facing.
+    """
+    if not role_ping_needs_permission(role):
+        return None
+    if role.is_default():
+        if not author_can_mention_everyone:
+            return (
+                f"要提醒 @everyone，你在這個頻道需要「{MENTION_EVERYONE_PERMISSION}」權限。"
+            )
+        if not bot_can_mention_everyone:
+            return (
+                "Bot 在這個頻道沒辦法 tag @everyone，到時候不會真的通知到人。"
+                f"請管理員在這個頻道給 Bot「{MENTION_EVERYONE_PERMISSION}」權限。"
+            )
+        return None
+    if not author_can_mention_everyone:
+        return (
+            f"身分組「{role.name}」沒有開放大家 tag，你在這個頻道需要"
+            f"「{MENTION_EVERYONE_PERMISSION}」權限才能提醒它。"
+        )
+    if not bot_can_mention_everyone:
+        return (
+            f"身分組「{role.name}」沒有開放大家 tag，而 Bot 在這個頻道沒有"
+            f"「{MENTION_EVERYONE_PERMISSION}」權限，到時候不會真的通知到人。"
+            "請管理員給 Bot 這個權限，或在身分組設定開啟「允許任何人@提及此身分組」。"
+        )
+    return None
+
+
+def _is_role(row: dict) -> bool:
+    return row.get("target_type") == TARGET_ROLE
+
+
 # ---- mixin -----------------------------------------------------------------
 
 
@@ -329,17 +434,14 @@ class ReminderMixin:
             "CREATE INDEX IF NOT EXISTS idx_reminders_due "
             "ON reminders(status, due_ts)"
         )
-        # Tables created before the delivery option predate this column.
-        # Existing rows were all DMs, which is exactly the column default.
-        columns = [
+        # Tables created by an older version lack the columns added since.
+        columns = {
             row[1] for row in conn.execute("PRAGMA table_info(reminders)").fetchall()
-        ]
-        if "delivery" not in columns:
-            logger.info("Adding reminders.delivery column (default 'dm')")
-            conn.execute(
-                "ALTER TABLE reminders ADD COLUMN "
-                "delivery TEXT NOT NULL DEFAULT 'dm'"
-            )
+        }
+        for name, definition in _ADDED_COLUMNS:
+            if name not in columns:
+                logger.info("Adding reminders.%s column (%s)", name, definition)
+                conn.execute(f"ALTER TABLE reminders ADD COLUMN {name} {definition}")
 
     # ---- storage (sync; call through asyncio.to_thread) --------------------
 
@@ -353,17 +455,25 @@ class ReminderMixin:
         message: str,
         due_ts: int,
         delivery: str = DELIVERY_DM,
+        target_type: str = TARGET_USER,
     ) -> int:
         if delivery not in DELIVERY_MODES:
             raise ValueError(f"unknown delivery mode: {delivery!r}")
+        if target_type not in TARGET_TYPES:
+            raise ValueError(f"unknown target type: {target_type!r}")
+        if target_type == TARGET_ROLE and (
+            delivery != DELIVERY_PUBLIC or not guild_id or not channel_id
+        ):
+            # A role has no inbox: its reminder can only be a channel post.
+            raise ValueError("a role reminder must be a public post in a guild channel")
         conn = sqlite3.connect(self.db_path)
         try:
             cursor = conn.execute(
                 """
                 INSERT INTO reminders
                     (creator_id, target_id, guild_id, channel_id, message,
-                     due_ts, created_ts, status, delivery)
-                VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+                     due_ts, created_ts, status, delivery, target_type)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
                 """,
                 (
                     creator_id,
@@ -374,6 +484,7 @@ class ReminderMixin:
                     due_ts,
                     int(time.time()),
                     delivery,
+                    target_type,
                 ),
             )
             conn.commit()
@@ -394,7 +505,11 @@ class ReminderMixin:
             conn.close()
 
     def list_reminders_sync(self, user_id: int) -> list[dict]:
-        """Outstanding reminders this user set, or that are aimed at them."""
+        """Outstanding reminders this user set, or that are aimed at them.
+
+        A role reminder is aimed at no one person: it lists for whoever set
+        it, not for every member of the role.
+        """
         conn = sqlite3.connect(self.db_path)
         conn.row_factory = sqlite3.Row
         try:
@@ -402,10 +517,10 @@ class ReminderMixin:
                 dict(row)
                 for row in conn.execute(
                     "SELECT * FROM reminders "
-                    "WHERE (creator_id = ? OR target_id = ?) "
+                    "WHERE (creator_id = ? OR (target_type = ? AND target_id = ?)) "
                     "AND status IN ('pending', 'sending') "
                     "ORDER BY due_ts",
-                    (user_id, user_id),
+                    (user_id, TARGET_USER, user_id),
                 )
             ]
         finally:
@@ -416,18 +531,23 @@ class ReminderMixin:
 
         Either side may cancel: the person who set it, and the person it is
         aimed at -- nobody should be stuck receiving a ping someone else
-        scheduled at them.
+        scheduled at them. A role reminder has no one person to hand that
+        to, so only whoever set it can cancel it.
         """
         conn = sqlite3.connect(self.db_path)
         conn.row_factory = sqlite3.Row
         try:
             row = conn.execute(
-                "SELECT creator_id, target_id, status FROM reminders WHERE id = ?",
+                "SELECT creator_id, target_id, target_type, status "
+                "FROM reminders WHERE id = ?",
                 (reminder_id,),
             ).fetchone()
             if row is None:
                 return "not_found"
-            if user_id not in (int(row["creator_id"]), int(row["target_id"])):
+            may_cancel = {int(row["creator_id"])}
+            if row["target_type"] == TARGET_USER:
+                may_cancel.add(int(row["target_id"]))
+            if user_id not in may_cancel:
                 # Don't confirm the id exists to someone unrelated to it.
                 return "not_found"
             if row["status"] != "pending":
@@ -518,25 +638,40 @@ class ReminderMixin:
         embed.set_footer(text=creator_label)
         return embed
 
+    def _creator_label(self, row: dict) -> str:
+        creator_id = int(row["creator_id"])
+        if not _is_role(row) and creator_id == int(row["target_id"]):
+            return "你自己設定的提醒"
+        creator = self.get_user(creator_id)
+        creator_name = creator.name if creator else f"使用者 {creator_id}"
+        return f"由 {creator_name} 設定"
+
+    def reminder_role_label(self, row: dict) -> str:
+        """Plain-text name of a role reminder's target, such as ``@Team``.
+
+        Plain text rather than ``<@&id>``: a role mention only renders inside
+        its own server, and these labels also end up in DMs and autocomplete.
+        """
+        role_id = int(row["target_id"])
+        guild_id = int(row.get("guild_id") or 0)
+        if role_id == guild_id:
+            return "@everyone"
+        guild = self.get_guild(guild_id) if guild_id else None
+        role = guild.get_role(role_id) if guild else None
+        return f"@{role.name}" if role else f"身分組 {role_id}"
+
     async def _deliver_reminder(self, row: dict) -> str:
         """Deliver one reminder. Never raises; returns the final status."""
-        target_id = int(row["target_id"])
-        creator_id = int(row["creator_id"])
+        embed = self._build_reminder_embed(row, self._creator_label(row))
+        if _is_role(row):
+            return await self._deliver_role_reminder(row, embed)
 
+        target_id = int(row["target_id"])
         try:
             target = self.get_user(target_id) or await self.fetch_user(target_id)
         except Exception:
             logger.exception("Reminder %s: cannot resolve target %s", row["id"], target_id)
             return "failed"
-
-        if creator_id == target_id:
-            creator_label = "你自己設定的提醒"
-        else:
-            creator = self.get_user(creator_id)
-            creator_name = creator.name if creator else f"使用者 {creator_id}"
-            creator_label = f"由 {creator_name} 設定"
-
-        embed = self._build_reminder_embed(row, creator_label)
 
         mode = row.get("delivery") or DELIVERY_DM
         if mode == DELIVERY_PUBLIC:
@@ -561,13 +696,10 @@ class ReminderMixin:
             return True
         except discord.Forbidden:
             logger.info(
-                "Reminder %s: DM to %s(%d) refused",
-                row["id"], target, int(row["target_id"]),
+                "Reminder %s: DM to %s(%d) refused", row["id"], target, target.id
             )
         except Exception:
-            logger.exception(
-                "Reminder %s: DM to %s failed", row["id"], row["target_id"]
-            )
+            logger.exception("Reminder %s: DM to %s failed", row["id"], target.id)
         return False
 
     async def _send_reminder_public(self, row: dict, target, embed) -> bool:
@@ -589,6 +721,93 @@ class ReminderMixin:
                 "Reminder %s: channel send to %d failed", row["id"], channel_id
             )
         return False
+
+    async def _deliver_role_reminder(self, row: dict, embed) -> str:
+        if await self._send_reminder_to_role(row, embed):
+            return "sent"
+        # A role has no DMs to fall back on. Tell whoever set it instead, so a
+        # deleted channel or role doesn't swallow the reminder silently -- yet
+        # it still counts as failed: the people it was for never saw it.
+        await self._tell_creator_role_post_failed(row, embed)
+        return "failed"
+
+    async def _send_reminder_to_role(self, row: dict, embed) -> bool:
+        channel_id = int(row.get("channel_id") or 0)
+        role_id = int(row["target_id"])
+        if not channel_id:
+            return False
+        try:
+            channel = (
+                self.get_channel(channel_id) or await self.fetch_channel(channel_id)
+            )
+            role = channel.guild.get_role(role_id)
+            if role is None:
+                logger.warning(
+                    "Reminder %s: role %d no longer exists", row["id"], role_id
+                )
+                return False
+            may_ping = await self._creator_may_ping_role(
+                channel, role, int(row["creator_id"])
+            )
+            if not may_ping:
+                logger.warning(
+                    "Reminder %s: creator %s can no longer mention role %d here; "
+                    "posting without the ping",
+                    row["id"], row["creator_id"], role_id,
+                )
+            await channel.send(
+                content=role_mention_text(role),
+                embed=embed,
+                allowed_mentions=role_allowed_mentions(role, may_ping),
+            )
+            return True
+        except Exception:
+            logger.exception(
+                "Reminder %s: posting for role %d in channel %d failed",
+                row["id"], role_id, channel_id,
+            )
+        return False
+
+    async def _creator_may_ping_role(self, channel, role, creator_id: int) -> bool:
+        """Whether the creator could still ping ``role`` in ``channel`` now.
+
+        Asked again at send time because roles get locked down, and people
+        lose permissions or leave, between setting a reminder and its firing.
+        """
+        if not role_ping_needs_permission(role):
+            return True
+        guild = channel.guild
+        member = guild.get_member(creator_id)
+        if member is None:
+            try:
+                member = await guild.fetch_member(creator_id)
+            except Exception:  # left the server, or the lookup failed: no ping
+                return False
+        return bool(channel.permissions_for(member).mention_everyone)
+
+    async def _tell_creator_role_post_failed(self, row: dict, embed) -> None:
+        creator_id = int(row["creator_id"])
+        try:
+            creator = self.get_user(creator_id) or await self.fetch_user(creator_id)
+        except Exception:
+            logger.exception(
+                "Reminder %s: cannot resolve creator %s", row["id"], creator_id
+            )
+            return
+        embed.add_field(
+            name="⚠️ 沒能在頻道送出",
+            value=(
+                f"這則提醒原本要在頻道裡 tag {self.reminder_role_label(row)}，"
+                "但沒能送出（頻道或身分組可能已被刪除，或 Bot 沒有發言權限），"
+                "所以改私訊通知你。"
+            ),
+            inline=False,
+        )
+        if await self._send_reminder_dm(row, creator, embed):
+            logger.info(
+                "Reminder %s: told creator %d the role post failed",
+                row["id"], creator_id,
+            )
 
     async def reminder_monitor(self) -> None:
         await asyncio.sleep(5)  # let startup settle
@@ -625,10 +844,18 @@ __all__ = [
     "DELIVERY_MODES",
     "DELIVERY_PUBLIC",
     "MAX_MESSAGE_LENGTH",
+    "MENTION_EVERYONE_PERMISSION",
     "REMINDER_MAX_PENDING_PER_USER",
     "ReminderMixin",
     "ReminderTimeError",
+    "TARGET_ROLE",
+    "TARGET_TYPES",
+    "TARGET_USER",
     "TIME_FORMAT_HELP",
     "TZ",
     "parse_reminder_time",
+    "role_allowed_mentions",
+    "role_mention_text",
+    "role_ping_needs_permission",
+    "role_target_error",
 ]

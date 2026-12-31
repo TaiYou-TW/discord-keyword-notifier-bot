@@ -46,7 +46,7 @@ docker compose up --build
 - `/summarize <url> [lang] [transcript]`：摘要 YouTube 影片，可附上完整逐字稿
 - `/summarize_audio [file] [url] [lang] [transcript]`：摘要上傳的音檔，或 Google Drive／Dropbox 連結
 - `/draw <options> [count]`：抽籤，從候選項目中隨機抽出指定數量
-- `/remind <user> <time> [message] [delivery]`：在指定時間提醒某個人（可選私訊或公開 tag）
+- `/remind <target> <time> [message] [delivery]`：在指定時間提醒某個人或某個身分組（含只通知看得到該頻道的人的 @everyone；提醒人可選私訊或公開 tag）
 - `/remind_list`：查看你設定的、以及別人設給你的提醒
 - `/remind_cancel <reminder_id>`：取消一則還沒送出的提醒（支援自動完成）
 - Twitter Profile 新推文推播到指定 Discord 頻道（可選）
@@ -332,10 +332,14 @@ OpenAI 與 Groq 都透過 OpenAI 相容 SDK 呼叫，只差 `base_url` 與金鑰
 ## ⏰ 提醒 `/remind`
 
 ```
-/remind user:@someone time:30m message:記得交週報
-/remind user:@me time:明天 9:00
-/remind user:@someone time:12/25 20:00 message:聖誕節 delivery:在這個頻道公開 tag
+/remind target:@someone time:30m message:記得交週報
+/remind target:@me time:明天 9:00
+/remind target:@someone time:12/25 20:00 message:聖誕節 delivery:在這個頻道公開 tag
+/remind target:@某身分組 time:晚上8點 message:開會囉
+/remind target:@everyone time:20:00 message:直播開始（只通知看得到這個頻道的人）
 ```
+
+`target` 是同一個選單，可以選人，也可以選身分組（含 `@everyone`），見下方〈提醒身分組〉。
 
 支援的時間寫法：
 
@@ -363,6 +367,27 @@ OpenAI 與 Groq 都透過 OpenAI 相容 SDK 呼叫，只差 `base_url` 與金鑰
 - 兩種都有兩條路可走，所以對方關私訊、或頻道被刪掉，提醒都不會默默消失。
 - `/remind_list` 會標出每則提醒用哪一種（🔔 私訊／📢 公開 tag）。
 - 公開 tag 發在**當初設定提醒的那個頻道**，不是另外指定頻道。
+- 提醒身分組時 `delivery` 不用填：身分組一律公開 tag（選「私訊」會被拒絕）。
+
+### 提醒身分組（含 @everyone）
+
+`target` 選身分組時，時間到 Bot 會在**當初設定提醒的那個頻道**公開 tag 該身分組。
+
+- **只會通知看得到那個頻道的人**：這是 Discord 本身的規則。被 tag 的訊息發在哪個頻道，
+  就只有看得到那個頻道的人會收到通知。所以在私人頻道設 `target:@everyone`，
+  通知的就是這個頻道的成員，不是整個伺服器；身分組也一樣，只有看得到該頻道的成員會被通知。
+  想通知特定一群人，就到他們看得到的頻道設定即可。確認訊息會寫出「會通知」誰。
+- **權限跟 Discord 一致**，Bot 不會變成繞過權限的管道：
+  - 身分組設定有開「允許任何人@提及此身分組」：任何人都能設定。
+  - 沒開的身分組，以及 `@everyone`：設定的人要在那個頻道有「提及 @everyone、@here 和所有身分組」權限
+    （可以用頻道權限覆寫只在特定頻道開放），**Bot 自己**也要有這個權限，否則 tag 送出去也不會真的通知到人，
+    所以設定當下就會擋下並說明原因。
+  - 時間到送出前會再檢查一次：如果設定的人已經沒有權限（或已離開伺服器），提醒照樣發在頻道，但不會 tag 到人。
+- Bot 在這個頻道不能發言（或不能嵌入連結）時，設定當下就會拒絕。
+- 送出時頻道或身分組已經被刪掉、或 Bot 被拿掉發言權限：改私訊通知**設定的人**，提醒不會默默消失。
+- 不會改成私訊身分組裡的每個人，也不會逐一 tag 每個成員來「模擬」@everyone：那樣會繞過權限，
+  也會無視成員「抑制 @everyone 和 @here」的通知設定。
+- 確認訊息是公開的；身分組提醒只會出現在設定者的 `/remind_list`，也只有設定者能取消。
 
 ### 查看與取消
 
@@ -403,6 +428,7 @@ pytest
   （`tests/conftest.py` 會把 `DB_PATH` 指到暫存檔，需要 SQLite 的測試各自用 `tmp_path`）。
 - 涵蓋 `/draw` 的分隔與上限、`/remind` 的時間解析（含所有該被拒絕的輸入）、提醒的儲存／
   取消權限／佇列與送達（兩種 delivery 模式與各自的 fallback、延遲標記、重啟回收、
-  舊資料庫的欄位遷移），以及所有 slash 指令的註冊與參數型別。
+  舊資料庫的欄位遷移）、身分組與 @everyone 提醒（設定與送出時的權限檢查、
+  只 tag 指定身分組的 allowed mentions、送不出去時改通知設定者），以及所有 slash 指令的註冊與參數型別。
 - `conftest.py` 在缺少 `python-dotenv` 時會自動塞一個 stub，所以不完整的開發用 venv 也跑得動。
 - CI：每次 push 到 `main` 和每個 PR 都會跑（見 `.github/workflows/ci.yml`）。
